@@ -77,7 +77,8 @@ The default sizes match the panel's shape, leaving out any larger than native:
 - **16:9:** 2560×1440, 2048×1152, 1920×1080, 1680×945, 1600×900, 1440×810, 1280×720
 - **Other shapes** (ultrawide, 3:2): no defaults; pass `--sizes`
 
-**Tip:** on a 16" 2560×1600 monitor, 1680×1050 makes text and controls about the same size as on a 14" MacBook Pro.
+**Tip:** on a 16" 2560×1600 monitor, 1728×1080 makes text and controls the same physical size as on a 14" MacBook Pro
+at its default 1512×982 (both about 127 points per inch). 1680×1050 is about 2.5% larger.
 
 `bin/hidpi status` lists the installed overrides, their sizes, and whether each file is still as installed.
 
