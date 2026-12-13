@@ -1,0 +1,22 @@
+#!/bin/bash
+# Stand-in for sudo: logs, allows only what hidpi may run as root, and refuses
+# any path outside the test folder.
+set -euo pipefail
+printf '%s\n' "$*" >>"$TEST_ROOT/sudo.log"
+name="${1##*/}"
+case "$name" in install | rm | rmdir | defaults) ;; *) exit 99 ;; esac
+if [ "${SUDO_FAILS_ON:-}" = "$name" ]; then exit 1; fi
+if [ "$name" = defaults ]; then exec "$@"; fi
+
+args=()
+shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o | -g) shift 2; continue ;; # only root can change owners
+    "$TEST_ROOT"/*) ;;
+    /*) exit 99 ;;
+  esac
+  args+=("$1")
+  shift
+done
+exec "$name" "${args[@]}"

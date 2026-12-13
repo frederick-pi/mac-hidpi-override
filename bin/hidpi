@@ -1,0 +1,438 @@
+#!/bin/bash
+#
+# hidpi - add sharp HiDPI ("Retina") sizes for external monitors on Apple
+# Silicon Macs, by installing a per-model display override that macOS reads at
+# boot. See README.md. Must keep working on macOS's bash 3.2.
+
+set -euo pipefail
+
+# System tools first, so a same-named tool elsewhere on PATH is never run.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export PATH LC_ALL=C
+
+# Injectable for the tests; each command is a single word or path.
+OVERRIDES_BASE="${OVERRIDES_BASE:-/Library/Displays/Contents/Resources/Overrides}"
+STATE_DIR="${STATE_DIR:-$HOME/.local/share/mac-hidpi-override}"
+SUDO="${SUDO:-sudo}"
+DEFAULTS_CMD="${DEFAULTS_CMD:-defaults}"
+SYSTEM_PROFILER_CMD="${SYSTEM_PROFILER_CMD:-system_profiler}"
+IOREG_CMD="${IOREG_CMD:-ioreg}"
+
+MANIFEST="$STATE_DIR/manifest"
+BACKUP_DIR="$STATE_DIR/backups"
+PREF=(/Library/Preferences/com.apple.windowserver DisplayResolutionEnabled)
+APPLE_VENDOR=610
+TAB=$'\t'
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  hidpi detect
+  hidpi enable  [--vendor HEX --product HEX --native WxH] [--sizes WxH,WxH,...]
+                [--name NAME] [--dry-run] [--yes] [--force]
+  hidpi disable [--vendor HEX --product HEX] [--yes]
+  hidpi status
+
+  --native WxH   the panel's native resolution
+  --sizes LIST   "looks like" sizes to add (default: chosen by aspect ratio)
+  --name NAME    name macOS shows for the display
+  --dry-run      print what would be installed and write nothing
+  --yes          do not ask for confirmation
+  --force        allow vendor 610 (Apple)
+
+Reboot after enable or disable: macOS reads overrides at boot.
+USAGE
+}
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'hidpi: warning: %s\n' "$*" >&2; }
+die() { printf 'hidpi: error: %s\n' "$*" >&2; exit 1; }
+
+confirm() {
+  local reply=""
+  if [[ "$YES" -eq 1 ]]; then return 0; fi
+  printf 'Proceed? [y/N] '
+  read -r reply || true
+  case "$reply" in y | Y | yes) ;; *) die "aborted, nothing was changed" ;; esac
+}
+
+# --------------------------------------------------------------- validation
+
+# "0x4A8B" -> "4a8b", "0610" -> "610": the form macOS uses in override paths.
+normalize_id() {
+  local re='^(0[xX])?([0-9a-fA-F]{1,4})$'
+  [[ "$1" =~ $re ]] || die "invalid ID '$1': expected 1 to 4 hex digits, as printed by 'hidpi detect'"
+  printf '%x\n' "$((16#${BASH_REMATCH[2]}))"
+}
+
+is_size() {
+  local re='^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$'
+  [[ "$1" =~ $re ]]
+}
+
+# fits WxH NATIVE
+fits() { [[ "${1%x*}" -le "${2%x*}" && "${1#*x}" -le "${2#*x}" ]]; }
+
+# parse_sizes WxH,WxH,... NATIVE
+parse_sizes() {
+  local rest="$1," size
+  while [[ -n "$rest" ]]; do
+    size="${rest%%,*}"
+    rest="${rest#*,}"
+    is_size "$size" || die "invalid size '$size': expected WxH, for example 1600x1000"
+    fits "$size" "$2" || die "size $size is larger than the panel ($2)"
+    say "$size"
+  done
+}
+
+default_sizes() {
+  local w="${1%x*}" h="${1#*x}" size sizes=""
+  if [[ $((w * 10)) -eq $((h * 16)) ]]; then
+    sizes="2048x1280 1920x1200 1728x1080 1680x1050 1600x1000 1440x900 1280x800"
+  elif [[ $((w * 9)) -eq $((h * 16)) ]]; then
+    sizes="2560x1440 2048x1152 1920x1080 1680x945 1600x900 1440x810 1280x720"
+  fi
+  for size in $sizes; do
+    if fits "$size" "$1"; then say "$size"; fi
+  done
+}
+
+# ---------------------------------------------------------------- the plist
+
+# One scale-resolutions entry: three big-endian uint32, the size macOS draws
+# (twice the "looks like" size) and the HiDPI flag.
+entry_hex() { printf '%08X%08X%08X\n' "$(($1 * 2))" "$(($2 * 2))" 1; }
+
+entry_base64() {
+  local bytes
+  bytes=$(entry_hex "$1" "$2" | sed 's/../\\x&/g')
+  # shellcheck disable=SC2059 # the format string is the bytes to emit
+  printf "$bytes" | base64
+}
+
+# render_plist VENDOR PRODUCT NAME SIZES
+render_plist() {
+  local size name
+  name=$(printf '%s' "$3" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>DisplayVendorID</key>
+  <integer>$((16#$1))</integer>
+  <key>DisplayProductID</key>
+  <integer>$((16#$2))</integer>
+  <key>DisplayProductName</key>
+  <string>$name</string>
+  <key>scale-resolutions</key>
+  <array>
+PLIST
+  for size in $4; do say "    <data>$(entry_base64 "${size%x*}" "${size#*x}")</data>"; done
+  printf '  </array>\n</dict>\n</plist>\n'
+}
+
+# plist_get FILE KEYPATH - the value as text (an array's length, data as base64).
+# plutil prints its errors on stdout, so callers must check the exit status.
+plist_get() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }
+
+# Reads the sizes back from a plist, so what is shown is what macOS will see.
+print_sizes() {
+  local i=0 data hex w h
+  while data=$(plist_get "$1" "scale-resolutions.$i"); do
+    i=$((i + 1))
+    hex=$(printf '%s' "$data" | base64 --decode | od -An -v -tx1 | tr -d ' \n' | tr 'a-f' 'A-F') || hex=unreadable
+    if [[ ! "$hex" =~ ^[0-9A-F]{16}00000001$ ]]; then say "    other entry: $hex"; continue; fi
+    w=$((16#${hex:0:8}))
+    h=$((16#${hex:8:8}))
+    printf '    looks like %-10s drawn at %-10s %s %s %s\n' \
+      "$((w / 2))x$((h / 2))" "${w}x${h}" "${hex:0:8}" "${hex:8:8}" "${hex:16:8}"
+  done
+}
+
+# ---------------------------------------------------------------- detection
+
+# native_size VENDOR PRODUCT - from the display driver, because system_profiler
+# reports the current mode, which is not native once a scaled size is in use.
+native_size() {
+  local i key="DisplayAttributes.ProductAttributes" file="$WORK/ioreg.plist"
+  for ((i = 0; i < 32; i++)); do
+    if [[ "$(plist_get "$file" "$i.$key.LegacyManufacturerID")" == "$((16#$1))" &&
+      "$(plist_get "$file" "$i.$key.ProductID")" == "$((16#$2))" ]]; then
+      say "$(plist_get "$file" "$i.DisplayAttributes.NativeFormatHorizontalPixels")x$(
+        plist_get "$file" "$i.DisplayAttributes.NativeFormatVerticalPixels")"
+      return 0
+    fi
+  done
+}
+
+# Prints a line per external display: vendor, product, native, mode, name (tabs).
+external_displays() {
+  local json="$WORK/displays.json" g d base vendor product native mode name
+  "$SYSTEM_PROFILER_CMD" -json SPDisplaysDataType >"$json" || die "system_profiler failed"
+  plist_get "$json" SPDisplaysDataType >/dev/null || die "could not read system_profiler's output"
+  "$IOREG_CMD" -a -r -d 1 -w 0 -c IOMobileFramebufferShim >"$WORK/ioreg.plist" || true
+  for ((g = 0; g < 8; g++)); do
+    for ((d = 0; d < 16; d++)); do
+      base="SPDisplaysDataType.$g.spdisplays_ndrvs.$d"
+      name=$(plist_get "$json" "$base._name") || break
+      vendor=$(plist_get "$json" "$base._spdisplays_display-vendor-id") || continue
+      product=$(plist_get "$json" "$base._spdisplays_display-product-id") || continue
+      # Virtual displays can report IDs that no override can match.
+      vendor=$(normalize_id "$vendor" 2>/dev/null) || continue
+      product=$(normalize_id "$product" 2>/dev/null) || continue
+      if [[ "$vendor" == "$APPLE_VENDOR" ]]; then continue; fi
+      native=$(native_size "$vendor" "$product")
+      is_size "$native" || native=unknown
+      mode=$(plist_get "$json" "$base._spdisplays_resolution") || mode=unknown
+      printf '%s\t%s\t%s\t%s\t%s\n' "$vendor" "$product" "$native" "$mode" \
+        "$(printf '%s' "$name" | tr -d '[:cntrl:]')"
+    done
+  done
+}
+
+cmd_detect() {
+  local displays vendor product native mode name
+  displays=$(external_displays)
+  if [[ -z "$displays" ]]; then
+    say "No external display found (Apple displays, vendor $APPLE_VENDOR, are skipped)."
+    return 0
+  fi
+  while IFS="$TAB" read -r vendor product native mode name; do
+    say "$name: vendor $vendor, product $product, native $native (now: $mode)"
+  done <<<"$displays"
+}
+
+# -------------------------------------------------------------------- state
+
+sha256_of() { if [[ -f "$1" ]]; then shasum -a 256 <"$1" | cut -d ' ' -f 1; fi; }
+
+# Prints 1, 0 or absent.
+pref_read() {
+  local value
+  value=$("$DEFAULTS_CMD" read "${PREF[@]}" 2>/dev/null) || value=absent
+  case "$value" in 1 | 0 | absent) say "$value" ;; *) die "${PREF[1]} has an unexpected value: $value" ;; esac
+}
+
+target_path() { say "$OVERRIDES_BASE/DisplayVendorID-$1/DisplayProductID-$2"; }
+
+# root writes through this path, so it must be what it looks like.
+check_target() {
+  if [[ -L "$1" || -L "${1%/*}" ]]; then die "$1 goes through a symbolic link; not touching it"; fi
+}
+
+# The manifest, tab-separated:
+#   previous  1|0|absent                              the setting before the first enable
+#   override  vendor  product  sha256  backup-name|-  installed path
+manifest_previous() { if [[ -f "$MANIFEST" ]]; then awk -F '\t' '$1 == "previous" { print $2 }' "$MANIFEST"; fi; }
+manifest_rows() { if [[ -f "$MANIFEST" ]]; then awk -F '\t' '$1 == "override"' "$MANIFEST"; fi; }
+manifest_others() { manifest_rows | awk -F '\t' -v id="$1/$2" '$2 "/" $3 != id'; }
+
+# Sets M_SHA and M_BACKUP; fails if this override is not in the manifest.
+manifest_find() {
+  M_SHA="" M_BACKUP="-"
+  IFS="$TAB" read -r _ _ _ M_SHA M_BACKUP _ < <(
+    manifest_rows | awk -F '\t' -v id="$1/$2" '$2 "/" $3 == id') || { M_BACKUP="-"; return 1; }
+}
+
+# manifest_prepare PREVIOUS ROWS - written next to the manifest, so that after
+# the privileged step only a rename is left to do.
+manifest_prepare() {
+  mkdir -p "$STATE_DIR"
+  printf 'previous\t%s\n%s\n' "$1" "$2" >"$MANIFEST.new"
+}
+
+# ----------------------------------------------------------- enable, disable
+
+cmd_enable() {
+  local displays mode detected="" sizes target plist sha previous rows backup="" keep dir
+  if [[ -n "$VENDOR$PRODUCT$NATIVE" ]]; then
+    if [[ -z "$VENDOR" || -z "$PRODUCT" || -z "$NATIVE" ]]; then die "--vendor, --product and --native go together"; fi
+    is_size "$NATIVE" || die "invalid native resolution '$NATIVE': expected WxH, for example 2560x1600"
+  else
+    displays=$(external_displays)
+    if [[ -z "$displays" ]]; then die "no external display found; connect it, or pass --vendor, --product and --native"; fi
+    if [[ "$displays" == *$'\n'* ]]; then
+      die "more than one external display; choose one from 'hidpi detect' with --vendor, --product and --native"
+    fi
+    IFS="$TAB" read -r VENDOR PRODUCT NATIVE mode detected <<<"$displays"
+    if [[ "$NATIVE" == unknown ]]; then
+      die "could not read the native resolution; pass --vendor $VENDOR --product $PRODUCT --native WxH"
+    fi
+  fi
+  if [[ "$VENDOR" == "$APPLE_VENDOR" && "$FORCE" -ne 1 ]]; then
+    die "vendor $APPLE_VENDOR is Apple (built-in panels); pass --force if you really mean it"
+  fi
+  case "$NAME" in *[[:cntrl:]]*) die "the name must not contain control characters" ;; esac
+  NAME="${NAME:-${detected:-External display}}"
+
+  if [[ -n "$SIZES" ]]; then sizes=$(parse_sizes "$SIZES" "$NATIVE" | awk '!seen[$0]++'); else sizes=$(default_sizes "$NATIVE"); fi
+  if [[ -z "$sizes" ]]; then die "no default sizes for a $NATIVE panel; pass --sizes"; fi
+  target=$(target_path "$VENDOR" "$PRODUCT")
+  dir="${target%/*}"
+  check_target "$target"
+  plist="$WORK/override.plist"
+  render_plist "$VENDOR" "$PRODUCT" "$NAME" "$sizes" >"$plist"
+  plutil -lint "$plist" >/dev/null || die "the generated plist is not valid; nothing was changed"
+  sha=$(sha256_of "$plist")
+
+  previous=$(manifest_previous)
+  if [[ -z "$previous" ]]; then previous=$(pref_read); fi
+  manifest_find "$VENDOR" "$PRODUCT" || true
+  keep="$M_BACKUP"
+  if [[ -e "$target" ]]; then
+    backup="DisplayVendorID-${VENDOR}_DisplayProductID-$PRODUCT.$(date -u +%Y%m%dT%H%M%SZ)"
+    while [[ -e "$BACKUP_DIR/$backup" ]]; do backup="$backup+"; done
+    # What disable restores: the last file that was not ours.
+    if [[ "$(sha256_of "$target")" != "$M_SHA" ]]; then keep="$backup"; fi
+  fi
+
+  say "Display: $NAME (vendor $VENDOR, product $PRODUCT), native $NATIVE"
+  say "Target:  $target"
+  say "Sizes, decoded from the generated plist:"
+  print_sizes "$plist"
+  say "Generated plist:"
+  sed 's/^/    /' "$plist"
+  say "Changes:"
+  if [[ -n "$backup" ]]; then say "    back up the existing override to $BACKUP_DIR/$backup"; fi
+  say "    $SUDO install -m 644 -o root -g wheel <generated plist> $target (and its folder, if missing)"
+  say "    $SUDO $DEFAULTS_CMD write ${PREF[*]} -bool YES"
+  say "    record both in $MANIFEST"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    say "Dry run: nothing was written. After a real enable, reboot."
+    return 0
+  fi
+  confirm
+
+  if [[ -n "$backup" ]]; then
+    mkdir -p "$BACKUP_DIR"
+    # noclobber: the shell itself refuses to overwrite a backup.
+    (set -o noclobber && cat "$target" >"$BACKUP_DIR/$backup") || die "could not back up $target; nothing was changed"
+  fi
+  rows=$(manifest_others "$VENDOR" "$PRODUCT")
+  manifest_prepare "$previous" "${rows:+$rows$'\n'}override$TAB$VENDOR$TAB$PRODUCT$TAB$sha$TAB$keep$TAB$target"
+  if [[ ! -d "$dir" ]]; then "$SUDO" install -d -m 755 -o root -g wheel "$dir" || die "could not create $dir"; fi
+  "$SUDO" install -m 644 -o root -g wheel "$plist" "$target" || die "could not install the override"
+  mv -f "$MANIFEST.new" "$MANIFEST"
+  "$SUDO" "$DEFAULTS_CMD" write "${PREF[@]}" -bool YES ||
+    die "the override is installed but ${PREF[1]} is not set; run enable again, or disable to undo"
+  say "Enabled. Reboot now: macOS reads overrides only at boot."
+  say "Then pick a size in System Settings > Displays (\"Show all resolutions\") and check the refresh rate."
+}
+
+cmd_disable() {
+  local rows target sha backup="" others previous restore=()
+  rows=$(manifest_rows)
+  if [[ -z "$rows" ]]; then die "nothing to disable: this tool has no override installed"; fi
+  if [[ -n "$VENDOR$PRODUCT" ]]; then
+    if [[ -z "$VENDOR" || -z "$PRODUCT" ]]; then die "--vendor and --product go together"; fi
+  elif [[ "$rows" == *$'\n'* ]]; then
+    die "more than one override is installed; choose one from 'hidpi status' with --vendor and --product"
+  else
+    IFS="$TAB" read -r _ VENDOR PRODUCT _ <<<"$rows"
+  fi
+  manifest_find "$VENDOR" "$PRODUCT" || die "this tool did not install an override for vendor $VENDOR, product $PRODUCT"
+
+  # Built from the IDs: a path in the manifest is never trusted for a removal.
+  target=$(target_path "$VENDOR" "$PRODUCT")
+  check_target "$target"
+  sha=$(sha256_of "$target")
+  if [[ -n "$sha" && "$sha" != "$M_SHA" ]]; then
+    warn "$target has changed since this tool installed it"
+    die "refusing to remove it; nothing was changed. Check the file and delete it yourself if you don't need it"
+  fi
+  if [[ "$M_BACKUP" != "-" ]]; then
+    backup="$BACKUP_DIR/${M_BACKUP##*/}"
+    if [[ ! -f "$backup" ]]; then die "the backup to restore is missing: $backup. To go without it, delete $target yourself"; fi
+  fi
+
+  # The setting is shared, so it goes back with the last override, and only if
+  # it still has the value enable gave it.
+  others=$(manifest_others "$VENDOR" "$PRODUCT")
+  previous=$(manifest_previous)
+  if [[ -z "$others" && "$(pref_read)" == 1 ]]; then
+    case "$previous" in
+      absent) restore=("$SUDO" "$DEFAULTS_CMD" delete "${PREF[@]}") ;;
+      0) restore=("$SUDO" "$DEFAULTS_CMD" write "${PREF[@]}" -bool NO) ;;
+    esac
+  fi
+
+  say "Changes:"
+  if [[ ${#restore[@]} -gt 0 ]]; then say "    ${restore[*]}"; fi
+  if [[ -n "$backup" ]]; then
+    say "    $SUDO install -m 644 -o root -g wheel $backup $target"
+  else
+    say "    $SUDO rm -f $target (and its folder, if empty)"
+  fi
+  confirm
+
+  # The setting first and the file last: if either fails, disable can be rerun.
+  if [[ ${#restore[@]} -gt 0 ]]; then "${restore[@]}" || die "could not restore ${PREF[1]}"; fi
+  if [[ -n "$others" ]]; then manifest_prepare "$previous" "$others"; fi
+  if [[ -n "$backup" ]]; then
+    "$SUDO" install -m 644 -o root -g wheel "$backup" "$target" || die "could not restore $backup"
+  else
+    "$SUDO" rm -f "$target" || die "could not remove $target"
+  fi
+  if [[ -n "$others" ]]; then mv -f "$MANIFEST.new" "$MANIFEST"; else rm -f "$MANIFEST"; fi
+  if [[ -d "${target%/*}" && -z "$(ls -A "${target%/*}")" ]]; then "$SUDO" rmdir "${target%/*}" || true; fi
+  say "Disabled. Reboot now: macOS reads overrides only at boot."
+}
+
+cmd_status() {
+  local file sha path
+  for file in "$OVERRIDES_BASE"/DisplayVendorID-*/DisplayProductID-*; do
+    if [[ ! -f "$file" ]]; then continue; fi
+    sha=$(manifest_rows | awk -F '\t' -v path="$file" '$6 == path { print $4 }')
+    if [[ -z "$sha" ]]; then
+      say "$file: not installed by this tool"
+    elif [[ "$sha" == "$(sha256_of "$file")" ]]; then
+      say "$file: matches the manifest"
+    else
+      say "$file: MODIFIED since it was installed"
+    fi
+    print_sizes "$file"
+  done
+  while IFS="$TAB" read -r _ _ _ _ _ path; do
+    if [[ -n "$path" && ! -f "$path" ]]; then say "$path: MISSING, but in the manifest"; fi
+  done < <(manifest_rows)
+  if [[ -z "$(manifest_rows)" ]]; then say "This tool has no override installed."; fi
+  say "${PREF[1]}: $(pref_read)"
+}
+
+main() {
+  local command="${1:-help}"
+  if [[ $# -gt 0 ]]; then shift; fi
+  VENDOR="" PRODUCT="" NATIVE="" SIZES="" NAME="" DRY_RUN=0 YES=0 FORCE=0
+  while [[ $# -gt 0 ]]; do
+    case "$command $1" in
+      "enable --dry-run") DRY_RUN=1; shift; continue ;;
+      "enable --force") FORCE=1; shift; continue ;;
+      "enable --yes" | "disable --yes") YES=1; shift; continue ;;
+    esac
+    if [[ -z "${2:-}" ]]; then die "unknown option or missing value: $1"; fi
+    case "$command $1" in
+      "enable --vendor" | "disable --vendor") VENDOR=$(normalize_id "$2") ;;
+      "enable --product" | "disable --product") PRODUCT=$(normalize_id "$2") ;;
+      "enable --native") NATIVE="$2" ;;
+      "enable --sizes") SIZES="$2" ;;
+      "enable --name") NAME="$2" ;;
+      *) die "unknown option for $command: $1" ;;
+    esac
+    shift 2
+  done
+
+  # Under sudo the state files would belong to root and later runs would fail.
+  if [[ "$(id -u)" -eq 0 && "$SUDO" == sudo ]]; then die "run this without sudo; it asks for it when needed"; fi
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/mac-hidpi-override.XXXXXX")
+  trap 'rm -rf "$WORK"' EXIT
+
+  case "$command" in
+    detect | enable | disable | status) "cmd_$command" ;;
+    help | -h | --help) usage ;;
+    *) usage >&2; die "unknown command: $command" ;;
+  esac
+}
+
+# Sourcing the file gives the tests its functions without running a command.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

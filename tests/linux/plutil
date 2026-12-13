@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Stand-in for the two plutil calls hidpi makes, to run the tests on Linux."""
+import base64, json, plistlib, sys
+
+try:
+    data = open(sys.argv[-1], "rb").read()
+    value = json.loads(data) if data.startswith(b"{") else plistlib.loads(data)
+    if sys.argv[1] == "-lint":
+        sys.exit(0)
+    for key in sys.argv[2].split("."):
+        value = value[int(key)] if isinstance(value, list) else value[key]
+    if isinstance(value, bytes):
+        value = base64.b64encode(value).decode()
+    print(len(value) if isinstance(value, (list, dict)) else value)
+except Exception as error:
+    sys.exit(f"plutil stand-in: {error!r}")

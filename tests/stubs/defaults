@@ -1,0 +1,11 @@
+#!/bin/bash
+# Stand-in for defaults: keeps the one setting hidpi uses in a file.
+set -euo pipefail
+[ "$2 $3" = "/Library/Preferences/com.apple.windowserver DisplayResolutionEnabled" ]
+case "$1 ${4:-} ${5:-}" in
+  "read  ") cat "$TEST_ROOT/pref" ;;
+  "write -bool YES") echo 1 >"$TEST_ROOT/pref" ;;
+  "write -bool NO") echo 0 >"$TEST_ROOT/pref" ;;
+  "delete  ") rm "$TEST_ROOT/pref" ;;
+  *) exit 99 ;;
+esac
